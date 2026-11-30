@@ -55,10 +55,7 @@ python-network-monitor/
 ├── network_monitor.py
 ├── requirements.txt
 ├── README.md
-├── LICENSE
 ├── .gitignore
-├── reports/
-│   └── sample_network_logs.json
 └── logs/  (generated locally; not published)
     ├── packet_logs.jsonl
     └── network_summaries.jsonl
