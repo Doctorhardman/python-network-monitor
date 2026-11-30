@@ -1,25 +1,51 @@
 # Python Network Monitor
 
-A Python-based network monitoring tool built with Scapy on Kali Linux. It captures IPv4 packets, identifies network protocols, extracts source and destination IP addresses, and saves monitoring records to JSON.
+A Python-based network monitoring tool built with Scapy on Kali Linux. This project captures IPv4 packets on an authorized network, analyzes traffic, identifies common services, detects selected traffic patterns, and stores structured records in JSON Lines format.
 
-This project was built as a hands-on cybersecurity learning project to practice Python, Linux, packet analysis, and network monitoring.
+Built as a hands-on cybersecurity learning project to develop practical skills in Python, Linux, packet analysis, network monitoring, and defensive security.
 
 ## Features
 
+### Packet Monitoring
 - Live IPv4 packet capture using Scapy
 - Source and destination IP extraction
 - TCP, UDP, ICMP, and OTHER protocol identification
-- UTC timestamp recording
-- JSON logging
-- Authorized subnet filtering
-- Basic packet-volume review alerts
+- Source and destination port identification
+- Packet size and UTC timestamp recording
+- Network interface identification
+
+### Network Intelligence
+- Authorized subnet filtering using Python's `ipaddress` module
+- Internal and external IP classification
+- Common service identification using port numbers
+- Selected destination-port review indicators
+
+### Traffic Analysis
+- Packet counts by source IP
+- Protocol statistics
+- Rolling 60-second traffic analysis
+- High traffic volume detection
+- Repeated TCP connection-attempt detection
+
+### Logging and Reliability
+- Structured JSON Lines packet logs
+- Separate network summary logs
+- Log rotation using `RotatingFileHandler`
+- 5 MB maximum log-file size with up to 5 backup files
+- Capture and packet-processing error handling
+- Graceful shutdown with final statistics
 
 ## Technologies
 
 - Python 3
 - Scapy
 - Kali Linux
-- JSON
+- ipaddress
+- json
+- datetime
+- collections
+- logging
+- pathlib
 - Git and GitHub
 
 ## Project Structure
@@ -29,19 +55,23 @@ python-network-monitor/
 ├── network_monitor.py
 ├── requirements.txt
 ├── README.md
+├── LICENSE
 ├── .gitignore
-└── reports/
-    └── sample_network_logs.json
+├── reports/
+│   └── sample_network_logs.json
+└── logs/  (generated locally; not published)
+    ├── packet_logs.jsonl
+    └── network_summaries.jsonl
 ```
 
-The live `network_logs.json` file and virtual environment are generated locally and are not included in the public repository.
+The Level 1 backup and live network logs are kept locally and excluded from the public repository.
 
 ## Installation
 
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/doctorhardman/python-network-monitor.git
+git clone https://github.com/Doctorhardman/python-network-monitor.git
 cd python-network-monitor
 ```
 
@@ -65,16 +95,16 @@ pip install -r requirements.txt
 
 ## Configuration
 
-Before starting the monitor, open `network_monitor.py` and update the network settings to match a network you own or are authorized to monitor.
+Before starting the monitor, configure the authorized subnet and capture interface in `network_monitor.py`.
 
-For example:
+Example:
 
 ```python
-AUTHORIZED_NETWORK = "192.168.1.0/24"
-LOCAL_IP = "192.168.1.25"
+AUTHORIZED_NETWORK = ipaddress.ip_network("10.0.0.0/24", strict=False)
+CAPTURE_INTERFACE = "wlan0"
 ```
 
-These are example values. Replace them with your own authorized subnet and the IP address of the computer running the monitor.
+Replace these settings with the subnet and interface for a network you own or are explicitly authorized to monitor.
 
 ## Running the Monitor
 
@@ -84,38 +114,82 @@ From the project directory, with the virtual environment activated:
 sudo "$(which python)" network_monitor.py
 ```
 
-The monitor captures visible IPv4 traffic and records timestamps, source IPs, destination IPs, and protocol information.
+The monitor displays its configuration and begins capturing matching traffic.
 
-Press `CTRL+C` to stop packet capture.
+Press `CTRL+C` to stop monitoring. The program displays final statistics and closes its log handlers.
 
 ## Viewing the Logs
 
-The program creates `network_logs.json` when it captures packets.
+The monitor creates two JSON Lines files inside the local `logs/` directory:
 
-To view the JSON records:
+- `packet_logs.jsonl` — individual packet records.
+- `network_summaries.jsonl` — traffic summaries and alert events.
 
-```bash
-python -m json.tool network_logs.json
-```
-
-## Testing
-
-Check the Python script for syntax errors:
+View packet records:
 
 ```bash
-python -m py_compile network_monitor.py
+cat logs/packet_logs.jsonl
 ```
 
-A sanitized example of the expected JSON record format is available in `reports/sample_network_logs.json`.
+View summary records:
+
+```bash
+cat logs/network_summaries.jsonl
+```
+
+Validate packet log JSON:
+
+```bash
+python -c 'import json; [json.loads(line) for line in open("logs/packet_logs.jsonl") if line.strip()]; print("Packet log JSON is valid")'
+```
+
+## Traffic Detection
+
+The monitor includes these traffic-analysis indicators:
+
+- **High traffic volume:** flags a source after 500 packets within a rolling 60-second window.
+- **Repeated TCP connection attempts:** flags 10 initial SYN attempts to the same destination and port within 60 seconds.
+- **Selected destination ports:** identifies traffic to ports 23 and 3389 for review.
+
+These indicators are intended for investigation, not proof of malicious activity.
+
+## Testing and Validation
+
+Level 2 testing included:
+
+- TCP, UDP, and ICMP packet identification.
+- Authorized subnet filtering.
+- Multiple source IP addresses.
+- Repeated TCP SYN detection using synthetic packets.
+- Rolling 60-second traffic analysis.
+- High traffic volume detection.
+- JSON Lines record validation.
+- Log rotation testing.
+- Invalid-interface exception handling.
+- Capture-error logging and shutdown handling.
+- Python syntax validation.
+
+### Performance Benchmark
+
+A controlled benchmark processed 1,000 synthetic TCP packets.
+
+| Measurement | Result |
+|---|---:|
+| Packets tested | 1,000 |
+| Packets processed | 1,000 |
+| Processing time | 0.2191 seconds |
+| Processing rate | Approximately 4,564 packets/second |
+
+Disk logging was disabled during this synthetic benchmark. This measures processing logic, not sustained live-capture throughput.
 
 ## Security and Limitations
 
 - Only monitor networks you own or have explicit permission to monitor.
 - Packet capture may require administrator privileges.
 - On ordinary Wi-Fi connections, the adapter may not see all unicast traffic between other devices.
-- High packet counts are review indicators, not proof of malicious activity.
-- This is an educational monitoring project, not a replacement for a professional intrusion detection system.
-- Real network logs may contain private information and should not be published publicly.
+- Logs may contain private IP addresses and device information. Do not publish unsanitized logs.
+- High packet counts and repeated connection attempts are review indicators, not proof of an attack.
+- This educational project is not a replacement for a professional intrusion detection system.
 
 ## Skills Demonstrated
 
@@ -123,7 +197,15 @@ A sanitized example of the expected JSON record format is available in `reports/
 - Linux command-line administration
 - Virtual environments and dependency management
 - Network protocols and packet capture
-- IP address analysis
-- JSON data handling
-- Basic traffic monitoring and alerting
+- IP address analysis and subnet filtering
+- Traffic analysis and detection logic
+- JSON Lines logging and log rotation
+- Exception handling and graceful shutdown
+- Testing and performance measurement
 - Git and GitHub version control
+
+## Project Development
+
+**Level 1:** Basic packet capture, protocol identification, and JSON logging.
+
+**Level 2:** Network intelligence, traffic analysis, detection indicators, structured logging, error handling, and performance testing.
