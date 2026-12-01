@@ -1,87 +1,106 @@
+#!/usr/bin/env python3
+"""Level 3 defensive network monitor for an authorized network."""
 
-from scapy.all import sniff, IP, TCP, UDP, ICMP
 from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+import argparse
 import ipaddress
-import logging
 import json
+import logging
+import os
+import signal
+import sys
+import time
+
+from scapy.all import sniff, IP, TCP, UDP, ICMP, ARP, DNS
 
 
-# ==================================================
+# ==========================================================
 # 1. CONFIGURATION
-# ==================================================
+# ==========================================================
 
-AUTHORIZED_NETWORK = ipaddress.ip_network(
-    "10.0.0.0/24",
-    strict=False
-)
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_FILE = BASE_DIR / "config.json"
+LOG_DIR = BASE_DIR / "logs"
 
-CAPTURE_INTERFACE = "wlan0"
-BPF_FILTER = f"net {AUTHORIZED_NETWORK}"
-
-LOG_DIRECTORY = Path("logs")
-PACKET_LOG_FILE = LOG_DIRECTORY / "packet_logs.jsonl"
-SUMMARY_LOG_FILE = LOG_DIRECTORY / "network_summaries.jsonl"
-
-MAX_LOG_SIZE = 5 * 1024 * 1024
-BACKUP_COUNT = 5
-
-WINDOW_SECONDS = 60
-HIGH_TRAFFIC_THRESHOLD = 500
-REPEATED_CONNECTION_THRESHOLD = 10
-
-REVIEW_DESTINATION_PORTS = {23, 3389}
-
-COMMON_PORTS = {
-    ("TCP", 20): "FTP-DATA",
-    ("TCP", 21): "FTP",
-    ("TCP", 22): "SSH",
-    ("TCP", 23): "TELNET",
-    ("TCP", 25): "SMTP",
-    ("TCP", 53): "DNS",
-    ("TCP", 80): "HTTP",
-    ("TCP", 110): "POP3",
-    ("TCP", 143): "IMAP",
-    ("TCP", 443): "HTTPS",
-    ("TCP", 445): "SMB",
-    ("TCP", 3389): "RDP",
-    ("TCP", 3306): "MYSQL",
-    ("TCP", 5432): "POSTGRESQL",
-    ("TCP", 8080): "HTTP-ALT",
-    ("TCP", 8443): "HTTPS-ALT",
-
-    ("UDP", 53): "DNS",
-    ("UDP", 67): "DHCP-SERVER",
-    ("UDP", 68): "DHCP-CLIENT",
-    ("UDP", 123): "NTP",
-    ("UDP", 161): "SNMP",
-    ("UDP", 443): "QUIC",
-    ("UDP", 1900): "SSDP",
-    ("UDP", 5353): "MDNS"
+DEFAULT_CONFIG = {
+    "authorized_network": "10.0.0.0/24",
+    "interface": "wlan0",
+    "capture_filter": "net 10.0.0.0/24 or arp",
+    "window_seconds": 60,
+    "high_traffic_threshold": 500,
+    "repeated_connection_threshold": 10,
+    "port_scan_threshold": 15,
+    "port_scan_window_seconds": 60,
+    "log_max_bytes": 5242880,
+    "log_backup_count": 5,
+    "summary_interval_seconds": 60,
+    "dashboard_refresh_seconds": 2,
+    "allowlisted_ips": [],
+    "allowlisted_macs": []
 }
 
 
-# ==================================================
-# 2. LOGGING SETUP
-# ==================================================
+def load_config():
+    if not CONFIG_FILE.exists():
+        CONFIG_FILE.write_text(
+            json.dumps(DEFAULT_CONFIG, indent=4) + "\n",
+            encoding="utf-8"
+        )
+        return DEFAULT_CONFIG.copy()
 
-LOG_DIRECTORY.mkdir(parents=True, exist_ok=True)
+    supplied = json.loads(
+        CONFIG_FILE.read_text(encoding="utf-8")
+    )
+
+    config = DEFAULT_CONFIG.copy()
+    config.update(supplied)
+
+    if "capture_filter" not in supplied:
+        config["capture_filter"] = (
+            f"net {config['authorized_network']} or arp"
+        )
+
+    return config
 
 
-def create_logger(name, filename):
+CONFIG = load_config()
 
+NETWORK = ipaddress.ip_network(
+    CONFIG["authorized_network"],
+    strict=False
+)
+
+INTERFACE = CONFIG["interface"]
+WINDOW = float(CONFIG["window_seconds"])
+PORT_SCAN_WINDOW = float(CONFIG["port_scan_window_seconds"])
+
+REVIEW_DESTINATION_PORTS = {23, 3389}
+
+
+# ==========================================================
+# 2. LOGGING
+# ==========================================================
+
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def make_logger(name, filename):
     logger = logging.getLogger(name)
     logger.setLevel(logging.INFO)
     logger.propagate = False
 
     if not logger.handlers:
-
         handler = RotatingFileHandler(
-            filename,
-            maxBytes=MAX_LOG_SIZE,
-            backupCount=BACKUP_COUNT,
+            LOG_DIR / filename,
+            maxBytes=int(CONFIG["log_max_bytes"]),
+            backupCount=int(CONFIG["log_backup_count"]),
             encoding="utf-8"
         )
 
@@ -94,528 +113,736 @@ def create_logger(name, filename):
     return logger
 
 
-packet_logger = create_logger(
-    "packet_monitor",
-    PACKET_LOG_FILE
+packet_logger = make_logger(
+    "network_monitor_packets",
+    "packet_logs.jsonl"
 )
 
-summary_logger = create_logger(
-    "network_summaries",
-    SUMMARY_LOG_FILE
+summary_logger = make_logger(
+    "network_monitor_summaries",
+    "network_summaries.jsonl"
+)
+
+alert_logger = make_logger(
+    "network_monitor_security",
+    "security_alerts.jsonl"
 )
 
 
-# ==================================================
-# 3. TRAFFIC STATISTICS
-# ==================================================
+def write_json(logger, record):
+    logger.info(
+        json.dumps(record, sort_keys=True, default=str)
+    )
 
-total_packets = 0
 
-source_packet_counts = Counter()
+# ==========================================================
+# 3. NETWORK STATISTICS AND TRACKING
+# ==========================================================
+
+stats = Counter()
 protocol_counts = Counter()
-connection_attempt_counts = Counter()
-flow_packet_counts = Counter()
+source_counts = Counter()
+flow_counts = Counter()
+dns_counts = Counter()
+alert_counts = Counter()
 
 recent_source_packets = defaultdict(deque)
 recent_tcp_connections = defaultdict(deque)
+recent_port_scans = defaultdict(deque)
 
-last_summary_time = None
+tcp_connections = {}
 
+arp_ip_to_mac = {}
+arp_conflicts_seen = set()
 
-# ==================================================
-# 4. NETWORK INTELLIGENCE
-# ==================================================
+last_summary_at = time.time()
+stop_requested = False
 
-def classify_ip(address):
+ALLOW_IPS = {
+    str(ipaddress.ip_address(address))
+    for address in CONFIG.get("allowlisted_ips", [])
+}
 
-    ip = ipaddress.ip_address(address)
-
-    if ip.is_private:
-        return "internal"
-
-    return "external"
-
-
-def identify_service(protocol, port):
-
-    if port is None:
-        return None
-
-    return COMMON_PORTS.get(
-        (protocol, port),
-        "UNKNOWN"
-    )
+ALLOW_MACS = {
+    address.lower()
+    for address in CONFIG.get("allowlisted_macs", [])
+}
 
 
-def is_authorized_packet(source_ip, destination_ip):
+# ==========================================================
+# 4. NETWORK SCOPE AND HELPERS
+# ==========================================================
 
-    source = ipaddress.ip_address(source_ip)
-    destination = ipaddress.ip_address(destination_ip)
+def authorized_ip(address):
+    try:
+        return ipaddress.ip_address(address) in NETWORK
+    except ValueError:
+        return False
 
+
+def packet_is_in_scope(source, destination):
     return (
-        source in AUTHORIZED_NETWORK
-        or destination in AUTHORIZED_NETWORK
+        authorized_ip(source)
+        or authorized_ip(destination)
     )
 
 
-# ==================================================
-# 5. TRAFFIC ANALYSIS HELPERS
-# ==================================================
-
-def remove_old_events(events, current_time):
-
+def prune_times(events, current_time, seconds):
     while (
         events
-        and current_time - events[0] > WINDOW_SECONDS
+        and current_time - events[0] > seconds
     ):
         events.popleft()
 
 
-def write_summary(event_type, details=None):
+# ==========================================================
+# 5. ALERT MANAGEMENT
+# ==========================================================
 
+def alert(alert_type, severity, details):
     record = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "event": event_type,
-        "total_packets": total_packets,
-        "packets_by_protocol": dict(protocol_counts),
-        "packets_by_source": dict(source_packet_counts),
-        "tcp_connection_attempts": dict(connection_attempt_counts)
-    }
-
-    if details:
-        record["details"] = details
-
-    summary_logger.info(
-        json.dumps(record)
-    )
-
-
-def generate_alert(alert_type, details):
-
-    alert = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "event": "traffic_alert",
+        "timestamp": utc_now(),
+        "event": "security_alert",
         "alert_type": alert_type,
+        "severity": severity,
         "details": details
     }
 
-    summary_logger.info(
-        json.dumps(alert)
-    )
+    alert_counts[severity] += 1
+    write_json(alert_logger, record)
 
     print(
-        f"REVIEW ALERT: {alert_type} - {details}"
+        f"[{severity}] {alert_type}: {details}"
     )
 
 
-# ==================================================
-# 6. TRAFFIC ANALYSIS
-# ==================================================
+# ==========================================================
+# 6. PORT SCAN DETECTION
+# ==========================================================
 
-def analyze_traffic(
-    packet,
-    source_ip,
-    destination_ip,
-    destination_port,
-    protocol,
-    packet_time
-):
+def detect_port_scan(source, destination, destination_port, now):
+    key = (source, destination)
+    events = recent_port_scans[key]
 
-    # ----------------------------------------------
-    # Count packets per source IP
-    # ----------------------------------------------
+    while (
+        events
+        and now - events[0][0] > PORT_SCAN_WINDOW
+    ):
+        events.popleft()
 
-    source_packet_counts[source_ip] += 1
+    events.append((now, destination_port))
 
-    recent_source_packets[source_ip].append(
-        packet_time
-    )
+    unique_ports = sorted({
+        port for _, port in events
+    })
 
-    source_events = recent_source_packets[source_ip]
-
-    remove_old_events(
-        source_events,
-        packet_time
-    )
-
-    # ----------------------------------------------
-    # Detect high traffic within 60 seconds
-    # ----------------------------------------------
-
-    if len(source_events) == HIGH_TRAFFIC_THRESHOLD:
-
-        generate_alert(
-            "HIGH_TRAFFIC_VOLUME",
+    if (
+        len(unique_ports)
+        == int(CONFIG["port_scan_threshold"])
+    ):
+        alert(
+            "POSSIBLE_PORT_SCAN",
+            "HIGH",
             {
-                "source_ip": source_ip,
-                "packets_in_60_seconds": len(source_events)
+                "source_ip": source,
+                "destination_ip": destination,
+                "unique_destination_ports": len(unique_ports),
+                "ports": unique_ports,
+                "window_seconds": PORT_SCAN_WINDOW
             }
         )
 
-    # ----------------------------------------------
-    # Count network flows
-    # ----------------------------------------------
 
-    flow_key = (
-        source_ip,
-        destination_ip,
-        destination_port,
-        protocol
+# ==========================================================
+# 7. TCP CONNECTION TRACKING
+# ==========================================================
+
+def track_tcp(packet, source, destination, source_port,
+              destination_port, now):
+
+    flags = int(packet[TCP].flags)
+
+    key = (
+        source,
+        source_port,
+        destination,
+        destination_port
     )
 
-    flow_packet_counts[flow_key] += 1
+    reverse_key = (
+        destination,
+        destination_port,
+        source,
+        source_port
+    )
 
-    # ----------------------------------------------
-    # Detect repeated TCP connection attempts
-    # ----------------------------------------------
+    # Initial SYN: connection request.
+    if flags & 0x02 and not flags & 0x10:
 
-    if protocol == "TCP":
-
-        connection_key = (
-            source_ip,
-            destination_ip,
-            destination_port
-        )
-
-        connection_events = recent_tcp_connections[
-            connection_key
+        attempts = recent_tcp_connections[
+            (source, destination, destination_port)
         ]
 
-        remove_old_events(
-            connection_events,
-            packet_time
-        )
+        prune_times(attempts, now, WINDOW)
+        attempts.append(now)
 
-        # TCP SYN = initial connection request.
-        # ACK must be absent for this to count as
-        # an initial SYN attempt.
-
-        flags = int(packet[TCP].flags)
-
-        is_initial_syn = (
-            (flags & 0x02) != 0
-            and (flags & 0x10) == 0
-        )
-
-        if is_initial_syn:
-
-            connection_events.append(packet_time)
-
-            connection_attempt_counts[connection_key] += 1
-
-            if (
-                len(connection_events)
-                == REPEATED_CONNECTION_THRESHOLD
-            ):
-
-                generate_alert(
-                    "REPEATED_CONNECTION_ATTEMPTS",
-                    {
-                        "source_ip": source_ip,
-                        "destination_ip": destination_ip,
-                        "destination_port": destination_port,
-                        "attempts_in_60_seconds": len(connection_events)
-                    }
-                )
-
-    # ----------------------------------------------
-    # Review selected destination ports
-    # ----------------------------------------------
-
-    if (
-        destination_port in REVIEW_DESTINATION_PORTS
-        and protocol == "TCP"
-    ):
-
-        flags = int(packet[TCP].flags)
-
-        if (flags & 0x02) and not (flags & 0x10):
-
-            generate_alert(
-                "REVIEW_DESTINATION_PORT",
+        if (
+            len(attempts)
+            == int(CONFIG["repeated_connection_threshold"])
+        ):
+            alert(
+                "REPEATED_CONNECTION_ATTEMPTS",
+                "MEDIUM",
                 {
-                    "source_ip": source_ip,
-                    "destination_ip": destination_ip,
-                    "destination_port": destination_port
+                    "source_ip": source,
+                    "destination_ip": destination,
+                    "destination_port": destination_port,
+                    "attempts_in_window": len(attempts)
+                }
+            )
+
+        tcp_connections[key] = {
+            "state": "SYN_SENT",
+            "started": now,
+            "last_seen": now
+        }
+
+        detect_port_scan(
+            source,
+            destination,
+            destination_port,
+            now
+        )
+
+        if destination_port in REVIEW_DESTINATION_PORTS:
+            alert(
+                "REVIEW_DESTINATION_PORT",
+                "LOW",
+                {
+                    "source_ip": source,
+                    "destination_ip": destination,
+                    "destination_port": destination_port,
+                    "note": "Review this connection attempt."
+                }
+            )
+
+    # SYN-ACK: target appears to acknowledge the request.
+    elif flags & 0x12 == 0x12:
+
+        if reverse_key in tcp_connections:
+            tcp_connections[reverse_key].update(
+                state="SYN_ACK_RECEIVED",
+                last_seen=now
+            )
+        else:
+            tcp_connections[key] = {
+                "state": "SYN_ACK_SEEN",
+                "started": now,
+                "last_seen": now
+            }
+
+    # ACK: observed connection may be established.
+    elif flags & 0x10 and key in tcp_connections:
+        tcp_connections[key].update(
+            state="ESTABLISHED",
+            last_seen=now
+        )
+
+    # FIN or RST: connection is closing or reset.
+    if flags & 0x01 or flags & 0x04:
+
+        state = (
+            "RESET"
+            if flags & 0x04
+            else "CLOSING"
+        )
+
+        if key in tcp_connections:
+            tcp_connections[key].update(
+                state=state,
+                last_seen=now
+            )
+
+        if reverse_key in tcp_connections:
+            tcp_connections[reverse_key].update(
+                state=state,
+                last_seen=now
+            )
+
+    if key in tcp_connections:
+        tcp_connections[key]["last_seen"] = now
+
+
+def prune_connections(now):
+    timeout = 300.0
+
+    stale = [
+        key
+        for key, value in tcp_connections.items()
+        if now - value["last_seen"] > timeout
+    ]
+
+    for key in stale:
+        del tcp_connections[key]
+
+
+# ==========================================================
+# 8. DNS MONITORING
+# ==========================================================
+
+def monitor_dns(packet, source, destination):
+    # Only count DNS queries, not DNS responses.
+    if DNS not in packet or packet[DNS].qr != 0 or not packet[DNS].qd:
+        return
+
+    try:
+        query = (
+            packet[DNS].qd.qname
+            .decode("utf-8", errors="replace")
+            .rstrip(".")
+            .lower()
+        )
+    except Exception:
+        query = str(packet[DNS].qd.qname)
+
+    if query:
+        dns_counts[query] += 1
+
+        write_json(
+            summary_logger,
+            {
+                "timestamp": utc_now(),
+                "event": "dns_query",
+                "source_ip": source,
+                "destination_ip": destination,
+                "query_name": query,
+                "query_type": int(packet[DNS].qd.qtype)
+            }
+        )
+
+
+# ==========================================================
+# 9. ARP SPOOFING INDICATOR
+# ==========================================================
+
+def monitor_arp(packet):
+    if ARP not in packet:
+        return
+
+    arp = packet[ARP]
+
+    # Only inspect ARP replies.
+    if int(arp.op) != 2:
+        return
+
+    address = str(arp.psrc)
+    mac = str(arp.hwsrc).lower()
+
+    if not authorized_ip(address):
+        return
+
+    if mac in ALLOW_MACS or address in ALLOW_IPS:
+        arp_ip_to_mac.setdefault(address, mac)
+        return
+
+    previous = arp_ip_to_mac.get(address)
+
+    if previous is None:
+        arp_ip_to_mac[address] = mac
+
+    elif previous != mac:
+
+        conflict = (
+            address,
+            previous,
+            mac
+        )
+
+        if conflict not in arp_conflicts_seen:
+            arp_conflicts_seen.add(conflict)
+
+            alert(
+                "POSSIBLE_ARP_SPOOFING",
+                "HIGH",
+                {
+                    "claimed_ip": address,
+                    "previous_mac": previous,
+                    "new_mac": mac,
+                    "note": "Verify against trusted network records."
                 }
             )
 
 
-# ==================================================
-# 7. PACKET PROCESSING
-# ==================================================
+# ==========================================================
+# 10. TRAFFIC ANALYSIS AND PACKET PROCESSING
+# ==========================================================
 
-def process_packet(packet):
-
-    global total_packets
-    global last_summary_time
+def packet_handler(packet):
+    global last_summary_at
 
     try:
+        # ARP monitoring is separate from IPv4 processing.
+        if ARP in packet:
+            monitor_arp(packet)
 
-        # Only process IPv4 packets
+            if IP not in packet:
+                return
+
         if IP not in packet:
             return
 
-        source_ip = packet[IP].src
-        destination_ip = packet[IP].dst
+        ip = packet[IP]
 
-        # Verify authorized network
-        if not is_authorized_packet(
-            source_ip,
-            destination_ip
-        ):
+        source = str(ip.src)
+        destination = str(ip.dst)
+
+        if not packet_is_in_scope(source, destination):
             return
 
-        # ------------------------------------------
-        # Identify protocol and ports
-        # ------------------------------------------
+        now = float(packet.time)
 
+        protocol = "OTHER"
         source_port = None
         destination_port = None
 
         if TCP in packet:
-
             protocol = "TCP"
-            source_port = packet[TCP].sport
-            destination_port = packet[TCP].dport
+            source_port = int(packet[TCP].sport)
+            destination_port = int(packet[TCP].dport)
 
         elif UDP in packet:
-
             protocol = "UDP"
-            source_port = packet[UDP].sport
-            destination_port = packet[UDP].dport
+            source_port = int(packet[UDP].sport)
+            destination_port = int(packet[UDP].dport)
 
         elif ICMP in packet:
-
             protocol = "ICMP"
 
-        else:
+        # Update overall statistics.
+        stats["total_packets"] += 1
+        protocol_counts[protocol] += 1
+        source_counts[source] += 1
 
-            protocol = "OTHER"
+        flow_key = (
+            f"{source}:{source_port}"
+            f"->{destination}:{destination_port}/{protocol}"
+        )
 
-        # ------------------------------------------
-        # Capture timestamp
-        # ------------------------------------------
-
-        packet_time = float(packet.time)
+        flow_counts[flow_key] += 1
 
         timestamp = datetime.fromtimestamp(
-            packet_time,
+            now,
             timezone.utc
         ).isoformat()
 
-        # ------------------------------------------
-        # Measure packet size
-        # ------------------------------------------
-
-        packet_size = len(packet)
-
-        # ------------------------------------------
-        # Identify network interface
-        # ------------------------------------------
-
-        network_interface = (
-            getattr(packet, "sniffed_on", None)
-            or CAPTURE_INTERFACE
-            or "unknown"
-        )
-
-        # ------------------------------------------
-        # Classify IP addresses
-        # ------------------------------------------
-
-        source_scope = classify_ip(source_ip)
-
-        destination_scope = classify_ip(
-            destination_ip
-        )
-
-        # ------------------------------------------
-        # Identify services
-        # ------------------------------------------
-
-        source_service = identify_service(
-            protocol,
-            source_port
-        )
-
-        destination_service = identify_service(
-            protocol,
-            destination_port
-        )
-
-        # ------------------------------------------
-        # Build packet record
-        # ------------------------------------------
-
-        packet_info = {
+        packet_record = {
             "timestamp": timestamp,
-            "source_ip": source_ip,
-            "destination_ip": destination_ip,
-            "source_scope": source_scope,
-            "destination_scope": destination_scope,
+            "source_ip": source,
+            "destination_ip": destination,
             "source_port": source_port,
             "destination_port": destination_port,
-            "source_service": source_service,
-            "destination_service": destination_service,
             "protocol": protocol,
-            "packet_size": packet_size,
-            "network_interface": network_interface
+            "packet_size": len(packet),
+            "interface": (
+                getattr(packet, "sniffed_on", None)
+                or INTERFACE
+            )
         }
 
-        # ------------------------------------------
-        # Update statistics
-        # ------------------------------------------
+        write_json(packet_logger, packet_record)
 
-        total_packets += 1
-        protocol_counts[protocol] += 1
+        # High traffic detection.
+        events = recent_source_packets[source]
 
-        # ------------------------------------------
-        # Write packet to JSON Lines log
-        # ------------------------------------------
+        prune_times(events, now, WINDOW)
+        events.append(now)
 
-        packet_logger.info(
-            json.dumps(packet_info)
-        )
-
-        # ------------------------------------------
-        # Analyze traffic
-        # ------------------------------------------
-
-        analyze_traffic(
-            packet,
-            source_ip,
-            destination_ip,
-            destination_port,
-            protocol,
-            packet_time
-        )
-
-        # ------------------------------------------
-        # Periodic summaries
-        # ------------------------------------------
-
-        if last_summary_time is None:
-
-            last_summary_time = packet_time
-
-        elif (
-            packet_time - last_summary_time
-            >= WINDOW_SECONDS
+        if (
+            len(events)
+            == int(CONFIG["high_traffic_threshold"])
         ):
-
-            write_summary(
-                "periodic_traffic_summary"
+            alert(
+                "HIGH_TRAFFIC_VOLUME",
+                "MEDIUM",
+                {
+                    "source_ip": source,
+                    "packets_in_window": len(events),
+                    "window_seconds": WINDOW
+                }
             )
 
-            last_summary_time = packet_time
+        # TCP analysis.
+        if (
+            protocol == "TCP"
+            and TCP in packet
+            and source_port is not None
+            and destination_port is not None
+        ):
+            track_tcp(
+                packet,
+                source,
+                destination,
+                source_port,
+                destination_port,
+                now
+            )
 
-        # ------------------------------------------
-        # Display progress
-        # ------------------------------------------
+        # DNS observation.
+        if protocol in {"UDP", "TCP"}:
+            monitor_dns(
+                packet,
+                source,
+                destination
+            )
 
-        if total_packets % 100 == 0:
+        prune_connections(now)
 
+        # Periodic network summary.
+        if (
+            now - last_summary_at
+            >= float(CONFIG["summary_interval_seconds"])
+        ):
+            write_summary("periodic_summary")
+            last_summary_at = now
+
+        if stats["total_packets"] % 100 == 0:
             print(
-                f"Packets processed: {total_packets}"
+                f"Packets processed: {stats['total_packets']}"
             )
 
     except Exception as error:
-
-        write_summary(
-            "packet_processing_error",
+        write_json(
+            summary_logger,
             {
+                "timestamp": utc_now(),
+                "event": "packet_processing_error",
                 "error": str(error)
             }
         )
 
         print(
-            f"Packet processing error: {error}"
+            f"Packet processing error: {error}",
+            file=sys.stderr
         )
 
 
-# ==================================================
-# 8. MAIN PROGRAM
-# ==================================================
+# ==========================================================
+# 11. REPORTING
+# ==========================================================
+
+def write_summary(event):
+    write_json(
+        summary_logger,
+        {
+            "timestamp": utc_now(),
+            "event": event,
+            "total_packets": stats["total_packets"],
+            "packets_by_protocol": dict(protocol_counts),
+            "packets_by_source": dict(source_counts),
+            "active_tcp_connections": len(tcp_connections),
+            "dns_unique_names": len(dns_counts),
+            "alerts_by_severity": dict(alert_counts)
+        }
+    )
+
+
+def write_final_report():
+    report = {
+        "generated_at": utc_now(),
+        "authorized_network": str(NETWORK),
+        "interface": INTERFACE,
+        "total_packets": stats["total_packets"],
+        "packets_by_protocol": dict(protocol_counts),
+        "top_sources": source_counts.most_common(10),
+        "top_flows": flow_counts.most_common(10),
+        "top_dns_names": dns_counts.most_common(20),
+        "active_tcp_connection_records": len(tcp_connections),
+        "arp_ip_mac_mappings": dict(arp_ip_to_mac),
+        "alerts_by_severity": dict(alert_counts)
+    }
+
+    (LOG_DIR / "network_report.json").write_text(
+        json.dumps(
+            report,
+            indent=4,
+            sort_keys=True,
+            default=str
+        ) + "\n",
+        encoding="utf-8"
+    )
+
+
+# ==========================================================
+# 12. LIVE DASHBOARD
+# ==========================================================
+
+def print_dashboard():
+    os.system("clear")
+
+    print("PYTHON NETWORK MONITOR — LEVEL 3 DASHBOARD")
+    print("=" * 48)
+
+    print(f"Interface: {INTERFACE}")
+    print(f"Authorized network: {NETWORK}")
+    print(f"Packets captured: {stats['total_packets']}")
+    print(f"Protocols: {dict(protocol_counts)}")
+    print(f"Active TCP records: {len(tcp_connections)}")
+    print(f"Unique DNS names: {len(dns_counts)}")
+    print(f"ARP mappings: {len(arp_ip_to_mac)}")
+    print(f"Alerts: {dict(alert_counts)}")
+
+    print("\nTop sources:")
+
+    for address, count in source_counts.most_common(5):
+        print(f"  {address:<18} {count}")
+
+    print("\nTop DNS names:")
+
+    for name, count in dns_counts.most_common(5):
+        print(f"  {name:<36} {count}")
+
+    print("\nPress Ctrl+C to stop.")
+
+
+def run_dashboard():
+    print_dashboard()
+
+    while not stop_requested:
+        time.sleep(
+            float(CONFIG["dashboard_refresh_seconds"])
+        )
+
+        print_dashboard()
+
+
+# ==========================================================
+# 13. MAIN PROGRAM
+# ==========================================================
+
+def handle_signal(_signum, _frame):
+    global stop_requested
+
+    stop_requested = True
+    raise KeyboardInterrupt
+
 
 def main():
-
-    print("======================================")
-    print("     PYTHON NETWORK MONITOR LEVEL 2")
-    print("======================================")
-
-    print(
-        f"Authorized network: {AUTHORIZED_NETWORK}"
+    parser = argparse.ArgumentParser(
+        description="Defensive monitor for an authorized network"
     )
 
-    print(
-        f"Monitoring interface: {CAPTURE_INTERFACE}"
+    parser.add_argument(
+        "--dashboard",
+        action="store_true",
+        help="show the live terminal dashboard"
     )
 
-    print(
-        f"Capture filter: {BPF_FILTER}"
+    parser.add_argument(
+        "--check-config",
+        action="store_true",
+        help="display the configuration"
     )
 
-    print("Packet logging: Enabled")
-    print("Log rotation: Enabled")
-    print("Rolling 60-second analysis: Enabled")
-    print("Repeated connection detection: Enabled")
+    args = parser.parse_args()
 
-    print("\nPress CTRL+C to stop monitoring.\n")
+    if args.check_config:
+        print(json.dumps(CONFIG, indent=4))
+        print(f"Authorized network: {NETWORK}")
+        return 0
+
+    print("=" * 54)
+    print("       PYTHON NETWORK MONITOR — LEVEL 3")
+    print("=" * 54)
+
+    print(f"Authorized network: {NETWORK}")
+    print(f"Interface: {INTERFACE}")
+    print(f"Capture filter: {CONFIG['capture_filter']}")
+
+    print("Enabled:")
+    print("- High traffic detection")
+    print("- Repeated TCP connection detection")
+    print("- Port scan detection")
+    print("- TCP connection tracking")
+    print("- DNS monitoring")
+    print("- ARP mapping-change detection")
+    print("- Severity-based security alerts")
+    print("- Network reporting")
+
+    print("\nLogs:", LOG_DIR)
+    print("Dashboard: --dashboard")
+    print("Stop monitoring: Ctrl+C\n")
+
+    signal.signal(
+        signal.SIGTERM,
+        handle_signal
+    )
 
     try:
+        if args.dashboard:
+            from threading import Thread
 
-        sniff(
-            iface=CAPTURE_INTERFACE,
-            filter=BPF_FILTER,
-            prn=process_packet,
-            store=False
-        )
+            capture = Thread(
+                target=lambda: sniff(
+                    iface=INTERFACE,
+                    filter=CONFIG["capture_filter"],
+                    prn=packet_handler,
+                    store=False,
+                    stop_filter=lambda _packet: stop_requested
+                ),
+                daemon=True
+            )
+
+            capture.start()
+            run_dashboard()
+
+        else:
+            sniff(
+                iface=INTERFACE,
+                filter=CONFIG["capture_filter"],
+                prn=packet_handler,
+                store=False
+            )
 
     except KeyboardInterrupt:
-
         print("\nMonitor stopped by user.")
 
     except Exception as error:
-
-        write_summary(
-            "capture_error",
+        write_json(
+            summary_logger,
             {
+                "timestamp": utc_now(),
+                "event": "capture_error",
                 "error": str(error)
             }
         )
 
         print(
-            f"Capture interrupted: {error}"
+            f"Capture error: {error}",
+            file=sys.stderr
         )
 
-    finally:
+        return 1
 
+    finally:
         write_summary("monitor_stopped")
+        write_final_report()
 
         print("\nFinal statistics:")
-        print(f"Total packets: {total_packets}")
+        print(f"Total packets: {stats['total_packets']}")
         print(f"Protocols: {dict(protocol_counts)}")
-
-        print("\nLogs saved in:")
-        print(LOG_DIRECTORY)
+        print(f"Alerts: {dict(alert_counts)}")
+        print(f"Logs saved in: {LOG_DIR}")
 
         for logger in (
             packet_logger,
-            summary_logger
+            summary_logger,
+            alert_logger
         ):
-
             for handler in logger.handlers:
-
                 handler.flush()
-                handler.close()
 
-                logger.removeHandler(handler)
+    return 0
 
-
-# ==================================================
-# 9. PROGRAM ENTRY POINT
-# ==================================================
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
